@@ -11,6 +11,7 @@
 #   S2 bind negative paths            (tests/08)
 #   S3 verdict logic                  (tests/09)
 #   S4 select_only Y/N/Q matrix       (tests/10)
+#   S4b execute warm/measure          (tests/14)
 #   S5 type corpus semantics          (type_corpus 02/03 + tests/11)
 #   S6 pack/unpack roundtrip (dblink) (tests/12 COPY)
 #   S7 AWR capture tier               (03b path, gated; explicit SKIP if no snaps)
@@ -236,6 +237,12 @@ section "S4) select_only Y/N/Q matrix (tests/10)"
 st_sqlplus "${ST_TGT}" "${SCRIPT_DIR}/tests/10_select_only_modes.sql" \
   > "${LOG_DIR}/s4_select_only.log" 2>&1 || true
 gate_test "${LOG_DIR}/s4_select_only.log" "select_only modes"
+
+# ---------- S4b execute warm/measure ----------
+section "S4b) execute warm/measure (tests/14)"
+st_sqlplus "${ST_TGT}" "${SCRIPT_DIR}/tests/14_execute_warm_measure.sql" \
+  > "${LOG_DIR}/s4b_warm_measure.log" 2>&1 || true
+gate_test "${LOG_DIR}/s4b_warm_measure.log" "warm/measure"
 
 # ---------- S5 type corpus semantics ----------
 section "S5) Type corpus semantics (02 warm/capture -> 03 target -> 11 check)"

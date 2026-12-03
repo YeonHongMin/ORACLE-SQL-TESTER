@@ -21,6 +21,7 @@ Assertive tests (`[PASS]/[FAIL]` + `fail=0` + RAISE) are gated by
 | `11_type_status_check.sql` | Type corpus flow semantics (ST_TYPE_001) | logic_qa S5 |
 | `12_pack_roundtrip.sql` | Pack → staging (COPY via dblink or NOCOPY after impdp) → unpack → replay | logic_qa S6/S9 |
 | `13_report_content_check.sql` | UTL_FILE read-back of generated report; content markers | logic_qa S8 |
+| `14_execute_warm_measure.sql` | `p_warm_runs`/`p_measure_runs`: discard warm, `executions`=measure | logic_qa S4b |
 
 ```bash
 # full logic QA (runs all gated tests):

@@ -55,6 +55,7 @@ graph TD
   - Unpack (`ST_UNPACK_TUNING_SET`) — 사용자 impdp 이후
   - SQL 재실행 (`ST_EXECUTE_TUNING_SET`)
     - `p_timeout_sec`, `p_select_only` Y\|N\|Q (**기본 Y**), `p_exec_mode` EXECUTE\|EXPLAIN
+    - `p_warm_runs` (기본 1, 0..5) / `p_measure_runs` (기본 1, 1..9) — warm은 통계 미반영, measure는 평균 저장
   - 성능 비교 (`ST_ANALYZE_PERFORMANCE`)
     - `p_compare_metric` 기본 **BUFFER**, `compare_verdict`
   - 리포트 (`ST_GENERATE_REPORT`) HTML\|TEXT

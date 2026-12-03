@@ -34,17 +34,43 @@ cp config_lab.env.example config_lab.env
 
 ---
 
-## 회귀 (권장)
+## 회귀 / QA Plan (권장)
+
+다음 세션·릴리즈 전 **한 줄:**
+
+```bash
+cd examples
+./10_run_qa_plan.sh              # standard: 06 → 09(바인드 코퍼스) → 08 → 00
+./10_run_qa_plan.sh bind         # 바인드만
+./10_run_qa_plan.sh full         # + 07 FILE datapump + 05 scale (장시간)
+```
+
+상세 표: `docs/05-TDD.md` §4.6. 로그는 모두 `../log/`.
+
+### 개별 스크립트
 
 ```bash
 cd examples
 ./00_full_regression.sh      # 기능 회귀: cleanup→load→capture→execute→analyze→report + extras
 ./06_logic_qa.sh             # 로직 QA: bind/verdict/select_only/pack·datapump/AWR/리포트 (S0–S9)
-./05_scale_regression.sh     # 스케일 코퍼스 회귀 (아래)
-./07_corpus_datapump_qa.sh   # STAPP + FILE expdp→scp→impdp
-./08_capture_merge_qa.sh     # Capture×2 + AWR → Merge → Target (건수 일치 + bind)
+./05_scale_regression.sh     # 스케일 코퍼스 회귀 (아래, §04c 바인드 청크 포함)
+./07_corpus_datapump_qa.sh   # wipe both + Pack→scp→Unpack→warm Execute→sql_id gate (fail-fast)
+./08_capture_merge_qa.sh     # Capture×2 + AWR → Merge → Target (건수 일치 + bind smoke)
+./09_bind_corpus_qa.sh       # 바인드 코퍼스 규모 (기본 1000 SQL / 1400 binds, MISSING_BIND=0)
+./10_run_qa_plan.sh          # ★ QA Plan 러너 (위 조합)
 # 모든 로그는 ../log/ 만 (examples/ 아래 로그 금지)
 ```
+
+### Bind corpus QA (`09_bind_corpus_qa.sh`)
+
+| 단계 | 내용 |
+|------|------|
+| 01–02 | 세트 wipe · STAPP 테이블 확인 |
+| 03 | `02c` 청크 워크로드 (5 shapes × `ST_BIND_WL_ITER`, 기본 200) + Capture `module=ST_BIND_CORPUS` |
+| 04 | dblink 이관(SQL+bind) → EXECUTE — **SRC=SUCCESS**, **MISSING_BIND=0** |
+| 05 | `05_bind_storage` unit |
+
+환경: `ST_BIND_WL_ITER`(기본 200), `ST_BIND_MIN_SQL`(500), `ST_BIND_MIN_ROWS`(800). 로그: `log/bind_corpus_<stamp>/`.
 
 ### Capture×2 + AWR Merge QA (`08_capture_merge_qa.sh`)
 

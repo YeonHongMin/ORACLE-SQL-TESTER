@@ -38,7 +38,7 @@
 ### 4.3 기능 테스트 (Target)
 - 시나리오:
   - Unpack (사용자 impdp `TRUNCATE` 후) 또는 랩 DB Link 이관
-  - Execute: `p_select_only=Y`, (선택) EXPLAIN / `select_only=N`
+  - Execute: `p_select_only=Y`, `p_warm_runs`/`p_measure_runs` (기본 1/1), (선택) EXPLAIN / `select_only=N`
   - Analyze: 기본 BUFFER, `compare_verdict` 생성
   - HTML + TEXT 리포트
 - 합격 기준:
@@ -73,6 +73,36 @@
 - `examples/tests/01_security_bind_smoke.sql` — bind literal
 - `examples/type_corpus/` — 타입 다양성
 
+### 4.6 QA Plan (랩 권장 순서 — 다음 세션 실행용)
+
+**한 줄 실행:** `bash examples/10_run_qa_plan.sh` (`standard` 기본).
+
+| Plan | 명령 | 포함 |
+|------|------|------|
+| **standard** (기본) | `./10_run_qa_plan.sh` 또는 `./10_run_qa_plan.sh standard` | `06_logic_qa` → **`09_bind_corpus_qa`** → `08_capture_merge` → `00_full_regression` |
+| **bind** | `./10_run_qa_plan.sh bind` | **`09_bind_corpus_qa`만** (바인드 코퍼스 규모 + unit) |
+| **full** | `./10_run_qa_plan.sh full` | standard + `07_corpus_datapump` + `05_scale_regression` (장시간) |
+
+개별 스크립트 (Plan에 포함된 항목):
+
+| # | 스크립트 | 검증 초점 | 합격 기준 (요약) |
+|---|----------|-----------|------------------|
+| 06 | `06_logic_qa.sh` | 의미론 S0–S9 (+ S4b warm/measure) | ALL CHECKS PASSED |
+| **09** | **`09_bind_corpus_qa.sh`** | **바인드 코퍼스 규모** (5×N, NUMBER/DATE/VARCHAR2) | SRC≥500, binds≥800, COMPLETE, **MISSING_BIND=0**, SUCCESS=SRC |
+| 08 | `08_capture_merge_qa.sh` | Capture×2 + AWR → Merge → Target | SRC=XFER=SUCCESS=ANL, sql_id 유일 |
+| 00 | `00_full_regression.sh` | 기능 E2E + extras | ALL CHECKS PASSED |
+| 07 | `07_corpus_datapump_qa.sh` | wipe both + FILE pack/scp/unpack + warm Execute + **sql_id SRC=TGT** | ALL CHECKS PASSED (fail-fast) |
+| 05 | `05_scale_regression.sh` | 스케일(+04c 바인드 청크) | ALL CHECKS PASSED |
+
+로그: 각 스크립트 → `log/<name>_*/`. Plan 러너 요약 → `log/qa_plan_<stamp>/`.
+`ST_QA_STOP_ON_FAIL=N` 이면 실패 후에도 다음 스텝 계속.
+
+### 4.7 바인드 코퍼스 (상세)
+- 워크로드: `examples/scale_corpus/02c_stapp_bind_workload.sql` (마커 `ST_BC_*`, module `ST_BIND_CORPUS`)
+- QA: `examples/09_bind_corpus_qa.sh` — Plan **standard/bind/full**에 포함
+- 스케일 회귀: `05_scale_regression.sh` §04c (기본 `ST_BIND_WL_ITER=100`)
+- 스모크(소수): `tests/07a`/`07b` — logic QA S1
+
 ## 5. 네거티브 테스트
 - 권한 부족 (V$ 조회, Directory 권한)
 - 디렉터리 객체 누락
@@ -97,7 +127,8 @@
 - 변경 시 필수 재검증:
   - 설치 테스트 (ST_* / SP_*=0)
   - Source/Target 기능 테스트
-  - **`examples/00_full_regression.sh` 1회** (가능 환경)
+  - **`examples/10_run_qa_plan.sh standard`** (로직 + **바인드 코퍼스** + merge + full_reg)
+- 바인드/`ST_BIND_UTIL` 변경 시: `./10_run_qa_plan.sh bind` 또는 `./09_bind_corpus_qa.sh`
 - 임계값/파라미터 변경 시 `compare_verdict` 일관성 점검
 
 ## 9. 테스트 인수 기준 (Release Gate)
@@ -106,6 +137,7 @@
 - E2E 성공 + HTML/TEXT 리포트 생성
 - `src/`에 `DBMS_SQLPA` 0건
 - full_reg (랩): ALL CHECKS PASSED + Analyze 행 > 0
+- **바인드 코퍼스 QA:** `09` ALL CHECKS PASSED (`MISSING_BIND=0`) — Plan standard에 포함
 
 ## 10. 문서 연결
 - 목표/성공 지표: `docs/01-PRD.md`
@@ -114,3 +146,4 @@
 - 모듈 설계: `docs/04-SDD.md`
 - 리포트 Decision: `docs/06-REPORT-KPI.md`
 - 세션 맥락·작업 규칙: `AGENTS.md`
+- 랩 실행: `examples/README.md` · `examples/10_run_qa_plan.sh`

@@ -6,6 +6,8 @@ ACCEPT tuning_set_name CHAR PROMPT 'Tuning set name [ST_SET_001]: ' DEFAULT 'ST_
 ACCEPT timeout_sec NUMBER PROMPT 'Execution timeout sec [30]: ' DEFAULT 30
 ACCEPT commit_interval NUMBER PROMPT 'Commit interval [100]: ' DEFAULT 100
 ACCEPT select_only CHAR PROMPT 'Select-only Y/N [Y]: ' DEFAULT 'Y'
+ACCEPT warm_runs NUMBER PROMPT 'Warm runs (discard) [1]: ' DEFAULT 1
+ACCEPT measure_runs NUMBER PROMPT 'Measure runs (average) [1]: ' DEFAULT 1
 ACCEPT buffer_threshold NUMBER PROMPT 'Buffer regress threshold pct [5]: ' DEFAULT 5
 ACCEPT elapsed_threshold NUMBER PROMPT 'Elapsed regress threshold pct [0]: ' DEFAULT 0
 ACCEPT report_dir CHAR PROMPT 'Report directory object [ST_REPORT_DIR]: ' DEFAULT 'ST_REPORT_DIR'
@@ -29,7 +31,9 @@ BEGIN
     p_tuning_set_name => '&tuning_set_name',
     p_timeout_sec     => &timeout_sec,
     p_commit_interval => &commit_interval,
-    p_select_only     => '&select_only'
+    p_select_only     => '&select_only',
+    p_warm_runs       => &warm_runs,
+    p_measure_runs    => &measure_runs
   );
 END;
 /

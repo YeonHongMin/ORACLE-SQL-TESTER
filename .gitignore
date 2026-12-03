@@ -1,7 +1,0 @@
-examples/config_lab.env
-log/
-*.log
-
-.claude/
-.cursor/
-.codex/

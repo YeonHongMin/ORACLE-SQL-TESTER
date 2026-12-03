@@ -1,10 +1,13 @@
 # SQL-TESTER — 사용자 가이드 (단일 문서)
 
-**제품 버전: v0.1.2** · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 릴리즈 zip: `release/sql-tester_v0.1.2_*.zip`
+**제품 버전: v0.1.2** · 변경 이력: [`CHANGELOG.md`](CHANGELOG.md) · 릴리즈 zip: 저장소 루트 `release/sql-tester_v0.1.2_*.zip` (`examples/build_release.sh`로 생성)
 
 Oracle **SPA / RAT 라이선스 없이** Source ↔ Target SQL 성능을 비교합니다.
 Oracle SPA Task·`DBMS_SQLPA`·RAT를 쓰지 않으며, 수집·이관·재생·비교는 제품 자체 절차입니다.
 **Data Pump와 `scp -rp`는 사용자 절차입니다** (제품은 `DBMS_DATAPUMP`를 호출하지 않습니다).
+
+**라이선스:** MIT ([`LICENSE`](LICENSE)) — 사용·수정·포크·재배포 자유 (MIT 조건 준수 시).
+Oracle 및 관련 마크는 Oracle Corporation의 상표입니다. 이 프로젝트는 Oracle Corporation과 제휴하지 않으며, Oracle의 승인·보증을 받지 않습니다.
 
 대상 독자: **DBA / 성능 엔지니어**. **이 문서 하나만으로 1회 설치·실행·판독**이 목표입니다.
 (구 `HOW_TO_USE_SQL-TESTER.md`는 2026-08-19에 이 파일로 통합·삭제되었습니다.)
@@ -52,6 +55,7 @@ sqlplus <user>/<pass>@<connect_string> @<script.sql>
 - [11. 트러블슈팅](#11-트러블슈팅)
 - [12. 랩 검증 (고객 필수 아님)](#12-랩-검증-고객-필수-아님)
 - [13. 디렉터리 구조·문서 지도](#13-디렉터리-구조문서-지도)
+- [라이선스](#라이선스)
 
 ---
 
@@ -66,6 +70,7 @@ sqlplus <user>/<pass>@<connect_string> @<script.sql>
 | Directory 객체 | `ST_EXPORT_DIR` / `ST_IMPORT_DIR` / `ST_REPORT_DIR` (Directory는 ST_*만) |
 | 필수 권한 | `CREATE SESSION`, 자기 스키마 DDL, `UTL_FILE`, Directory READ/WRITE |
 | 권장 권한 | `SELECT ANY DICTIONARY` (또는 `V$`/`DBA_HIST_*` 개별 GRANT), DBA 롤(랩) |
+| Oracle 팩 라이선스 | Cursor 캡처·Execute·Analyze·Report — 팩 불필요. **AWR 캡처는 Diagnostics Pack 필요** (EE, §3.2) |
 
 클라이언트에 Oracle Client가 있으면:
 
@@ -187,6 +192,9 @@ BEGIN ST_BIND_UTIL.refresh_health('ST_SET_001'); END;
 
 Tuning Pack / `DBMS_SQLTUNE` **없이** `DBA_HIST_SQLSTAT`·`SQLTEXT`·`SQLBIND` 사용.
 
+> **라이선스 고지:** `DBA_HIST_*`(AWR) 조회는 Oracle **Diagnostics Pack** 라이선스(Enterprise Edition)가 필요합니다.
+> 팩 라이선스가 없는 환경은 §3.1 커서 캡처(V$ 기반 — 팩 불필요)만 사용하세요.
+
 | 파라미터 | 설명 |
 |----------|------|
 | `p_begin_snap` / `p_end_snap` | 스냅 구간. NULL이면 `p_days`로 추정 |
@@ -297,10 +305,12 @@ END;
 
 | 파라미터 | 기본 | 설명 |
 |----------|------|------|
-| `p_timeout_sec` | 30 | wall-clock (EXECUTE 후·SELECT fetch) |
+| `p_timeout_sec` | 30 | wall-clock **per run** (EXECUTE 후·SELECT fetch) |
 | `p_commit_interval` | 100 | 커밋 주기 |
 | `p_select_only` | **Y** | Y=SELECT만 / N=DML·PL/SQL 포함 / Q=INSERT…SELECT는 SELECT 부분, 기타 DML→EXPLAIN |
 | `p_exec_mode` | EXECUTE | EXECUTE \| EXPLAIN (plan만, `PLAN_TABLE` 필요) |
+| `p_warm_runs` | **1** | 통계 **미반영** 선행 실행 (버퍼 워밍). `0`이면 바로 측정 |
+| `p_measure_runs` | **1** | 측정 실행 횟수. 저장 메트릭은 **평균**. `executions` 컬럼 = 이 값 |
 
 ```sql
 BEGIN
@@ -309,11 +319,15 @@ BEGIN
     p_timeout_sec     => 30,
     p_commit_interval => 100,
     p_select_only     => 'Y',
-    p_exec_mode       => 'EXECUTE'
+    p_exec_mode       => 'EXECUTE',
+    p_warm_runs       => 1,
+    p_measure_runs    => 1
   );
 END;
 /
 ```
+
+각 SQL은 `warm + measure`회 실행됩니다. warm 구간 통계는 버리고, measure 구간만 평균해 TARGET 행에 넣습니다. `EXPLAIN` 모드에서는 warm/measure를 적용하지 않습니다.
 
 **주의**: `p_select_only=N`이면 캡처된 INSERT/UPDATE/DELETE가 Target에서 실행됩니다. 프로덕션 직접 재생 금지.
 실패는 전체 중단이 아니라 오류 분류 누적입니다 (`MISSING_BIND` / `HARNESS_SQL` / `UNSUPPORTED_DATATYPE` / `SKIPPED_DML` 등 — §6, §11).
@@ -541,22 +555,24 @@ cp config_lab.env.example config_lab.env   # 최초 1회 편집
 ## 13. 디렉터리 구조·문서 지도
 
 ```text
-src/
-├── shared/          # 00_create_sqltester_user.sql, 01_create_tables.sql, roles, ST_BIND_UTIL, pack/unpack
-├── source_db/       # install + workflow + procedures (CAPTURE/MERGE/PACK/…)
-└── target_db/       # install + workflow + procedures (UNPACK/EXECUTE/ANALYZE/REPORT/…)
+(제품 루트 = 이 문서가 있는 디렉터리)
+src/                 # shared/ · source_db/ · target_db/
 examples/            # 랩 예제 (config_lab.env.*, 코퍼스, 회귀 스크립트) — 고객 필수 아님
 docs/                # 01–08 SSOT (PRD·TRD·Flow·SDD·TDD·KPI·추출·Baseline)
+LICENSE              # MIT
+
+(저장소 루트 — 제품 디렉터리 밖)
+release/             # 배포 zip (examples/build_release.sh 출력)
 log/                 # 실행 로그 (gitignore, 릴리즈 제외)
-release/             # 배포 zip
+../AGENTS.md         # 개발 SSOT
 ```
 
-> 과거 `reference/` 트리는 삭제되었습니다. 과거 `lab/`·`transfer/`는 `examples/`·`log/`로 재구성되었습니다 (2026-08-19).
+> 과거 `reference/` 트리는 삭제되었습니다. 과거 `lab/`·`transfer/`는 `examples/`·`log/`로 재구성되었습니다 (2026-08-19). 2026-12-03부터 제품 트리는 저장소 루트의 하위 `ORACLE-SQL-TESTER/`에 있다.
 
 | 파일 | 용도 |
 |------|------|
 | **README.md (이 파일)** | **사용자 가이드 단일 문서 — 설치·실행·판독** |
-| AGENTS.md | 단일 SSOT — 온보딩·세션 맥락·백로그 (개발·에이전트용) |
+| ../AGENTS.md | 단일 SSOT — 온보딩·세션 맥락·백로그 (개발·에이전트용, 저장소 루트) |
 | CHANGELOG.md | 버전별 변경 이력 (v0.1.0–v0.1.2) |
 | docs/03-User-Flow.md | 사용자 흐름도 |
 | docs/06-REPORT-KPI.md | 리포트 KPI·배지·Go/No-Go·승인 훅 |
@@ -571,9 +587,21 @@ release/             # 배포 zip
 | 항목 | 값 |
 |------|-----|
 | **제품 버전** | **v0.1.2** |
+| 라이선스 | MIT — [`LICENSE`](LICENSE) |
 | 변경 이력 | [`CHANGELOG.md`](CHANGELOG.md) — 0.1.0 / 0.1.1 / 0.1.2 |
 | 릴리즈 zip | `release/sql-tester_v0.1.2_yymmdd_hhmiss.zip` |
 | 패키지 내 확인 | `VERSION`, `RELEASE_NOTES.md` |
 
 문서·zip·`VERSION` 파일의 제품 버전은 모두 **v0.1.2**로 맞춥니다.
 운영 비밀번호는 저장소에 커밋하지 마세요. `examples/config_lab.env`는 로컬 전용입니다.
+
+---
+
+## 라이선스
+
+**MIT License** — 전문: [`LICENSE`](LICENSE). Copyright © 2026 Yeon Hong Min.
+
+- 상업적·비상업적 사용, 수정, **포크**, 재배포가 자유입니다 (MIT 조건: 저작권·허가 고지 유지).
+- 본 소프트웨어는 **보증 없이 "AS IS"**로 제공됩니다.
+- Oracle 및 관련 마크는 Oracle Corporation의 상표입니다. 이 프로젝트는 Oracle Corporation과 제휴하지 않으며, Oracle의 승인·보증을 받지 않습니다.
+- 실행 대상 Oracle Database의 라이선스는 사용자 책임입니다 — AWR 캡처(`ST_CAPTURE_AWR_STATS`)는 **Diagnostics Pack** 라이선스가 필요하고, 커서 캡처(`ST_CAPTURE_QUERY_STATS`, V$ 기반)는 팩이 필요 없습니다 (§3.2).

@@ -17,6 +17,7 @@
 그래서 STAPP에 **원본 생성 코퍼스**를 둔다. TPC 쿼리 원문은 복사하지 않는다.
 
 - 소형 다양 쿼리 **20종** × N (리터럴 변형 → 개별 sql_id) — 기본 N=1000 → ≥2만 캡처
+- **바인드 코퍼스** (`02c_stapp_bind_workload.sql`) — 5 shapes × N (`EXECUTE IMMEDIATE … USING`, NUMBER/DATE/VARCHAR2). 기본 N=200 → **1000 SQL / ~1400 bind 행**. 마커 `ST_BC_*`. QA: `examples/09_bind_corpus_qa.sh`
 - **사용자 프로시저 객체 1002개** — `p_touch_orders`, `p_price_check` + 생성 `p_stapp_0001`…`p_stapp_1000`
 - **프로시저 호출 4형태** × N — named BEGIN/CALL + generated BEGIN/CALL
 - **대용량 SQL** — ≥512B, ~1KB×3, ~8KB×2, ~30KB(>20k 사이드카 라인), ~1MB

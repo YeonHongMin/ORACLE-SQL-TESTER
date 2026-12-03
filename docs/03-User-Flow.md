@@ -20,7 +20,7 @@ graph TD
   F --> G[사용자 expdp + scp -rp + impdp]
   G --> H[Target DB 설치/검증]
   H --> I[ST_UNPACK_TUNING_SET]
-  I --> J[Execute p_select_only=Y 기본]
+  I --> J[Execute warm+measure / p_select_only=Y]
   J --> K[Analyze BUFFER + compare_verdict]
   K --> L[HTML 또는 TEXT 리포트]
   L --> M{LIO_REGRESS / ENV_FASTER_WORSE_SQL 등 임계 초과?}

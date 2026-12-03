@@ -1,11 +1,13 @@
 --------------------------------------------------------------------------------
--- SQL-TESTER v1.2
+-- SQL-TESTER
 -- 01_st_execute_tuning_set.sql
 -- 튜닝셋의 SQL을 실제 실행하여 성능 측정 (핵심 프로시저)
 --------------------------------------------------------------------------------
 -- 실행 위치: TARGET DB
 -- 실행: sqlplus ... @src/target_db/procedures/01_st_execute_tuning_set.sql
 --
+-- v1.4:
+--  11. p_warm_runs / p_measure_runs — buffer warm (discard) then measure (average)
 -- v1.3:
 --   8. p_timeout_sec wall-clock enforce (post-EXECUTE + SELECT fetch loop)
 --   9. p_select_only=Y skips INSERT/UPDATE/DELETE/MERGE/DDL
@@ -16,7 +18,7 @@ SET SERVEROUTPUT ON;
 SET ECHO ON;
 
 PROMPT ============================================
-PROMPT Creating ST_EXECUTE_TUNING_SET (v1.3)
+PROMPT Creating ST_EXECUTE_TUNING_SET (v1.4)
 PROMPT ============================================
 
 CREATE OR REPLACE PROCEDURE ST_EXECUTE_TUNING_SET (
@@ -24,7 +26,9 @@ CREATE OR REPLACE PROCEDURE ST_EXECUTE_TUNING_SET (
     p_timeout_sec     IN NUMBER DEFAULT 30,
     p_commit_interval IN NUMBER DEFAULT 100,
     p_select_only     IN VARCHAR2 DEFAULT 'Y',  -- Y=skip DML | N=full | Q=query-portion/EXPLAIN for DML
-    p_exec_mode       IN VARCHAR2 DEFAULT 'EXECUTE'  -- EXECUTE | EXPLAIN
+    p_exec_mode       IN VARCHAR2 DEFAULT 'EXECUTE',  -- EXECUTE | EXPLAIN
+    p_warm_runs       IN NUMBER DEFAULT 1,   -- discard runs (buffer warm); 0=no warm
+    p_measure_runs    IN NUMBER DEFAULT 1    -- counted runs; metrics = average
 )
 AS
     --------------------------------------------------------------------------------
@@ -52,6 +56,19 @@ AS
     v_query_portion     CLOB;
     v_status_ok         VARCHAR2(20);
     v_mode_this         VARCHAR2(20);
+    v_warm_runs         NUMBER := NVL(p_warm_runs, 0);
+    v_measure_runs      NUMBER := NVL(p_measure_runs, 1);
+    v_run_i             NUMBER;
+    v_sum_elapsed       NUMBER;
+    v_sum_cpu           NUMBER;
+    v_sum_buffer        NUMBER;
+    v_sum_disk          NUMBER;
+    v_sum_rows          NUMBER;
+    v_run_elapsed       NUMBER;
+    v_run_cpu           NUMBER;
+    v_run_buffer        NUMBER;
+    v_run_disk          NUMBER;
+    v_run_rows          NUMBER;
 
     -- v1.2: 세션 통계 변수
     v_stat_logical_before  NUMBER;
@@ -294,15 +311,139 @@ AS
         END IF;
     END normalize_bind_name;
 
+    --------------------------------------------------------------------------------
+    -- One DBMS_SQL run: bind → execute → fetch. Timeout is per-run wall-clock.
+    --------------------------------------------------------------------------------
+    PROCEDURE execute_once(
+        p_sql           IN CLOB,
+        p_tuning_set_id IN NUMBER,
+        p_is_select     IN BOOLEAN,
+        p_out_rows      OUT NUMBER,
+        p_out_elapsed   OUT NUMBER,
+        p_out_cpu       OUT NUMBER,
+        p_out_buffer    OUT NUMBER,
+        p_out_disk      OUT NUMBER
+    ) IS
+        v_c          INTEGER := NULL;
+        v_local_rows INTEGER;
+        v_fn         NUMBER;
+        v_dum        VARCHAR2(4000);
+        v_bn         VARCHAR2(130);
+        v_lb         NUMBER;
+        v_pb         NUMBER;
+        v_cb         NUMBER;
+        v_t0         TIMESTAMP;
+    BEGIN
+        v_lb := get_session_stat('session logical reads');
+        v_pb := get_session_stat('physical reads');
+        v_cb := get_session_stat('CPU used by this session');
+        v_t0 := SYSTIMESTAMP;
+
+        v_c := DBMS_SQL.OPEN_CURSOR;
+        DBMS_SQL.PARSE(v_c, p_sql, DBMS_SQL.NATIVE);
+
+        IF count_bind_placeholders(p_sql) > 0
+           AND count_stored_binds(p_tuning_set_id) = 0 THEN
+            IF DBMS_SQL.IS_OPEN(v_c) THEN
+                DBMS_SQL.CLOSE_CURSOR(v_c);
+            END IF;
+            RAISE_APPLICATION_ERROR(-20943,
+                'MISSING_BIND: placeholders present but no captured bind values');
+        END IF;
+
+        FOR r_bind IN c_bind(p_tuning_set_id) LOOP
+            v_bn := normalize_bind_name(r_bind.bind_name);
+            IF v_bn IS NOT NULL THEN
+                BEGIN
+                    IF r_bind.bind_datatype_name IN ('NUMBER', 'BINARY_FLOAT', 'BINARY_DOUBLE') THEN
+                        IF r_bind.bind_value IS NULL THEN
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn, CAST(NULL AS NUMBER));
+                        ELSE
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn, TO_NUMBER(r_bind.bind_value));
+                        END IF;
+                    ELSIF r_bind.bind_datatype_name = 'DATE' THEN
+                        IF r_bind.bind_value IS NULL THEN
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn, CAST(NULL AS DATE));
+                        ELSE
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn,
+                                ST_BIND_UTIL.parse_bind_date(r_bind.bind_value));
+                        END IF;
+                    ELSIF r_bind.bind_datatype_name LIKE 'TIMESTAMP%' THEN
+                        IF r_bind.bind_value IS NULL THEN
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn, CAST(NULL AS TIMESTAMP));
+                        ELSE
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn,
+                                ST_BIND_UTIL.parse_bind_timestamp(r_bind.bind_value));
+                        END IF;
+                    ELSIF r_bind.bind_datatype_name IN ('RAW', 'LONG RAW') THEN
+                        IF r_bind.bind_value IS NULL THEN
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn, HEXTORAW(''));
+                        ELSE
+                            DBMS_SQL.BIND_VARIABLE(v_c, v_bn,
+                                HEXTORAW(REPLACE(r_bind.bind_value, ' ', '')));
+                        END IF;
+                    ELSIF r_bind.bind_datatype_name IN ('CLOB', 'BLOB', 'BFILE', 'LONG') THEN
+                        RAISE_APPLICATION_ERROR(-20942,
+                            'UNSUPPORTED_DATATYPE bind: ' || r_bind.bind_datatype_name);
+                    ELSE
+                        DBMS_SQL.BIND_VARIABLE(v_c, v_bn, r_bind.bind_value);
+                    END IF;
+                EXCEPTION
+                    WHEN OTHERS THEN
+                        IF SQLCODE = -20942 THEN RAISE; END IF;
+                        DBMS_SQL.BIND_VARIABLE(v_c, v_bn, NVL(r_bind.bind_value, ''));
+                END;
+            END IF;
+        END LOOP;
+
+        v_local_rows := DBMS_SQL.EXECUTE(v_c);
+        assert_within_timeout(v_t0);
+
+        IF p_is_select THEN
+            BEGIN
+                DBMS_SQL.DEFINE_COLUMN(v_c, 1, v_dum, 4000);
+                v_fn := 0;
+                LOOP
+                    EXIT WHEN DBMS_SQL.FETCH_ROWS(v_c) = 0;
+                    v_fn := v_fn + 1;
+                    assert_within_timeout(v_t0);
+                    EXIT WHEN v_fn >= 100000;
+                END LOOP;
+                v_local_rows := v_fn;
+            EXCEPTION
+                WHEN OTHERS THEN
+                    IF SQLCODE = -20945 THEN RAISE; END IF;
+                    NULL;
+            END;
+        END IF;
+
+        DBMS_SQL.CLOSE_CURSOR(v_c);
+        assert_within_timeout(v_t0);
+
+        p_out_buffer  := get_session_stat('session logical reads') - v_lb;
+        p_out_disk    := get_session_stat('physical reads') - v_pb;
+        p_out_cpu     := (get_session_stat('CPU used by this session') - v_cb) * 10000;
+        p_out_elapsed := elapsed_seconds(v_t0) * 1000000;
+        p_out_rows    := v_local_rows;
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF v_c IS NOT NULL AND DBMS_SQL.IS_OPEN(v_c) THEN
+                DBMS_SQL.CLOSE_CURSOR(v_c);
+            END IF;
+            RAISE;
+    END execute_once;
+
 BEGIN
     DBMS_OUTPUT.PUT_LINE('============================================');
-    DBMS_OUTPUT.PUT_LINE('Execution Start (v1.3)');
+    DBMS_OUTPUT.PUT_LINE('Execution Start (v1.4)');
     DBMS_OUTPUT.PUT_LINE('============================================');
     DBMS_OUTPUT.PUT_LINE('Tuning Set: ' || p_tuning_set_name);
-    DBMS_OUTPUT.PUT_LINE('Timeout: ' || NVL(p_timeout_sec, 0) || ' sec (wall-clock enforce)');
+    DBMS_OUTPUT.PUT_LINE('Timeout: ' || NVL(p_timeout_sec, 0) || ' sec (wall-clock per run)');
     DBMS_OUTPUT.PUT_LINE('Commit Interval: ' || p_commit_interval);
     DBMS_OUTPUT.PUT_LINE('Select Mode: ' || v_select_mode || ' (Y=skip DML, Q=query-portion, N=full)');
     DBMS_OUTPUT.PUT_LINE('Exec Mode: ' || v_exec_mode);
+    DBMS_OUTPUT.PUT_LINE('Warm Runs: ' || v_warm_runs || ' (discard) / Measure Runs: ' ||
+                         v_measure_runs || ' (average)');
     DBMS_OUTPUT.PUT_LINE('============================================');
 
     IF v_exec_mode NOT IN ('EXECUTE', 'EXPLAIN') THEN
@@ -312,6 +453,12 @@ BEGIN
         RAISE_APPLICATION_ERROR(-20041, 'p_select_only must be Y|N|Q');
     END IF;
     IF v_select_mode = '1' THEN v_select_mode := 'Y'; END IF;
+    IF v_warm_runs < 0 OR v_warm_runs > 5 THEN
+        RAISE_APPLICATION_ERROR(-20042, 'p_warm_runs must be 0..5');
+    END IF;
+    IF v_measure_runs < 1 OR v_measure_runs > 9 THEN
+        RAISE_APPLICATION_ERROR(-20043, 'p_measure_runs must be 1..9');
+    END IF;
 
     --------------------------------------------------------------------------------
     -- v1.2: 원래 STATISTICS_LEVEL 저장
@@ -399,118 +546,40 @@ BEGIN
                 CONTINUE;
             END IF;
 
-            -- v1.2: 실행 전 세션 통계 캡처 (V$MYSTAT 기반)
-            v_stat_logical_before  := get_session_stat('session logical reads');
-            v_stat_physical_before := get_session_stat('physical reads');
-            v_stat_cpu_before      := get_session_stat('CPU used by this session');
-            v_exec_start_time      := SYSTIMESTAMP;
+            -- EXECUTE: warm runs discard stats; measure runs averaged into TARGET row
+            v_sum_elapsed := 0;
+            v_sum_cpu     := 0;
+            v_sum_buffer  := 0;
+            v_sum_disk    := 0;
+            v_sum_rows    := 0;
 
-            --------------------------------------------------------------------------------
-            -- v1.2 CRITICAL: DBMS_SQL 사용 (SQL Injection 방지)
-            -- 문자열 치환(REPLACE) 방식은 보안 취약점!
-            --------------------------------------------------------------------------------
-            v_cursor := DBMS_SQL.OPEN_CURSOR;
-            DBMS_SQL.PARSE(v_cursor, v_sql_text, DBMS_SQL.NATIVE);
-
-            -- Placeholders present but no captured binds → classify, do not ORA-01008 noise
-            IF count_bind_placeholders(v_sql_text) > 0
-               AND count_stored_binds(r_exec.tuning_set_id) = 0 THEN
-                RAISE_APPLICATION_ERROR(-20943,
-                    'MISSING_BIND: placeholders present but no captured bind values');
-            END IF;
-
-            -- v1.2: 바인드 변수 바인딩
-            FOR r_bind IN c_bind(r_exec.tuning_set_id) LOOP
-                v_bind_name := normalize_bind_name(r_bind.bind_name);
-
-                IF v_bind_name IS NOT NULL THEN
-                    BEGIN
-                        IF r_bind.bind_datatype_name IN ('NUMBER', 'BINARY_FLOAT', 'BINARY_DOUBLE') THEN
-                            IF r_bind.bind_value IS NULL THEN
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name, CAST(NULL AS NUMBER));
-                            ELSE
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name, TO_NUMBER(r_bind.bind_value));
-                            END IF;
-
-                        ELSIF r_bind.bind_datatype_name = 'DATE' THEN
-                            IF r_bind.bind_value IS NULL THEN
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name, CAST(NULL AS DATE));
-                            ELSE
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name,
-                                    ST_BIND_UTIL.parse_bind_date(r_bind.bind_value));
-                            END IF;
-
-                        ELSIF r_bind.bind_datatype_name LIKE 'TIMESTAMP%' THEN
-                            IF r_bind.bind_value IS NULL THEN
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name, CAST(NULL AS TIMESTAMP));
-                            ELSE
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name,
-                                    ST_BIND_UTIL.parse_bind_timestamp(r_bind.bind_value));
-                            END IF;
-
-                        ELSIF r_bind.bind_datatype_name IN ('RAW', 'LONG RAW') THEN
-                            IF r_bind.bind_value IS NULL THEN
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name, HEXTORAW(''));
-                            ELSE
-                                DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name,
-                                    HEXTORAW(REPLACE(r_bind.bind_value, ' ', '')));
-                            END IF;
-
-                        ELSIF r_bind.bind_datatype_name IN ('CLOB', 'BLOB', 'BFILE', 'LONG') THEN
-                            RAISE_APPLICATION_ERROR(-20942,
-                                'UNSUPPORTED_DATATYPE bind: ' || r_bind.bind_datatype_name);
-
-                        ELSE
-                            DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name, r_bind.bind_value);
-                        END IF;
-
-                    EXCEPTION
-                        WHEN OTHERS THEN
-                            IF SQLCODE = -20942 THEN RAISE; END IF;
-                            DBMS_SQL.BIND_VARIABLE(v_cursor, v_bind_name, NVL(r_bind.bind_value, ''));
-                    END;
+            FOR v_run_i IN 1 .. (v_warm_runs + v_measure_runs) LOOP
+                execute_once(
+                    p_sql           => v_sql_text,
+                    p_tuning_set_id => r_exec.tuning_set_id,
+                    p_is_select     => v_is_select,
+                    p_out_rows      => v_run_rows,
+                    p_out_elapsed   => v_run_elapsed,
+                    p_out_cpu       => v_run_cpu,
+                    p_out_buffer    => v_run_buffer,
+                    p_out_disk      => v_run_disk
+                );
+                IF v_run_i > v_warm_runs THEN
+                    v_sum_elapsed := v_sum_elapsed + NVL(v_run_elapsed, 0);
+                    v_sum_cpu     := v_sum_cpu     + NVL(v_run_cpu, 0);
+                    v_sum_buffer  := v_sum_buffer  + NVL(v_run_buffer, 0);
+                    v_sum_disk    := v_sum_disk    + NVL(v_run_disk, 0);
+                    v_sum_rows    := v_sum_rows    + NVL(v_run_rows, 0);
                 END IF;
             END LOOP;
 
-            -- 쿼리 실행 + wall-clock timeout
-            v_rows := DBMS_SQL.EXECUTE(v_cursor);
-            assert_within_timeout(v_exec_start_time);
+            v_target_elapsed := ROUND(v_sum_elapsed / v_measure_runs);
+            v_target_cpu     := ROUND(v_sum_cpu     / v_measure_runs);
+            v_target_buffer  := ROUND(v_sum_buffer  / v_measure_runs);
+            v_target_disk    := ROUND(v_sum_disk    / v_measure_runs);
+            v_target_rows    := ROUND(v_sum_rows    / v_measure_runs);
 
-            -- SELECT: drain rows with timeout checks (bounds long fetches)
-            IF v_is_select THEN
-                BEGIN
-                    DBMS_SQL.DEFINE_COLUMN(v_cursor, 1, v_dummy, 4000);
-                    v_fetch_n := 0;
-                    LOOP
-                        EXIT WHEN DBMS_SQL.FETCH_ROWS(v_cursor) = 0;
-                        v_fetch_n := v_fetch_n + 1;
-                        assert_within_timeout(v_exec_start_time);
-                        EXIT WHEN v_fetch_n >= 100000; -- safety cap
-                    END LOOP;
-                    v_rows := v_fetch_n;
-                EXCEPTION
-                    WHEN OTHERS THEN
-                        -- DEFINE may fail for exotic SELECT shapes — still OK if EXECUTE succeeded
-                        IF SQLCODE = -20945 THEN RAISE; END IF;
-                        NULL;
-                END;
-            END IF;
-
-            DBMS_SQL.CLOSE_CURSOR(v_cursor);
-            assert_within_timeout(v_exec_start_time);
-
-            --------------------------------------------------------------------------------
-            -- v1.2: 실행 후 세션 통계 (V$MYSTAT 기반)
-            -- V$SQL 조회 대신 세션 통계 차이로 성능 측정
-            --------------------------------------------------------------------------------
-            v_target_buffer  := get_session_stat('session logical reads') - v_stat_logical_before;
-            v_target_disk    := get_session_stat('physical reads') - v_stat_physical_before;
-            v_target_cpu     := (get_session_stat('CPU used by this session') - v_stat_cpu_before) * 10000;
-            v_elapsed_sec    := elapsed_seconds(v_exec_start_time);
-            v_target_elapsed := v_elapsed_sec * 1000000;
-            v_target_rows    := v_rows;
-
-            -- v1.2: Plan Hash Value 조회 (서브쿼리로 ORDER BY 적용)
+            -- Plan Hash Value (last active for sql_id)
             BEGIN
                 SELECT plan_hash_value INTO v_target_plan_hash
                 FROM (
@@ -526,10 +595,6 @@ BEGIN
 
             v_success_count := v_success_count + 1;
 
-            --------------------------------------------------------------------------------
-            -- v1.2 CRITICAL: TARGET 레코드 신규 INSERT (SOURCE 보존!)
-            -- UPDATE가 아닌 INSERT로 SOURCE/TARGET 데이터 분리
-            --------------------------------------------------------------------------------
             INSERT INTO tbl_tuning_set (
                 tuning_set_id, tuning_set_name, sql_id, sql_text,
                 plan_hash_value, execution_context, elapsed_time,
@@ -540,13 +605,10 @@ BEGIN
                 seq_tuning_set_id.NEXTVAL, p_tuning_set_name, r_exec.sql_id, v_sql_text,
                 v_target_plan_hash, 'TARGET', v_target_elapsed,
                 v_target_cpu, v_target_disk, v_target_buffer, v_target_rows,
-                1, 'Y', 'SUCCESS',
+                v_measure_runs, 'Y', 'SUCCESS',
                 NULL, SYSTIMESTAMP, SYSTIMESTAMP
             );
 
-            --------------------------------------------------------------------------------
-            -- v1.2: 주기적 COMMIT (UNDO 영역 관리)
-            --------------------------------------------------------------------------------
             IF MOD(v_execute_count, p_commit_interval) = 0 THEN
                 COMMIT;
                 DBMS_OUTPUT.PUT_LINE('Progress: ' || v_execute_count ||
@@ -559,12 +621,10 @@ BEGIN
             v_error_msg := SUBSTR(SQLERRM, 1, 1000);
             v_error_type := classify_error(v_error_code);
 
-            -- 커서 정리
             IF DBMS_SQL.IS_OPEN(v_cursor) THEN
                 DBMS_SQL.CLOSE_CURSOR(v_cursor);
             END IF;
 
-            -- 오류 기록
             INSERT INTO tbl_execution_error
             (error_id, tuning_set_name, sql_id, sql_text, error_type,
              error_code, error_message, error_date)
@@ -572,7 +632,6 @@ BEGIN
                     DBMS_LOB.SUBSTR(v_sql_text, 4000, 1), v_error_type,
                     v_error_code, v_error_msg, SYSTIMESTAMP);
 
-            -- TARGET 오류 레코드 INSERT
             INSERT INTO tbl_tuning_set (
                 tuning_set_id, tuning_set_name, sql_id, sql_text,
                 plan_hash_value, execution_context, is_executable, execution_status,
@@ -583,7 +642,6 @@ BEGIN
                 v_error_msg, SYSTIMESTAMP, SYSTIMESTAMP
             );
 
-            -- 주기적 COMMIT
             IF MOD(v_execute_count, p_commit_interval) = 0 THEN
                 COMMIT;
             END IF;
@@ -603,7 +661,7 @@ BEGIN
     END;
 
     DBMS_OUTPUT.PUT_LINE('============================================');
-    DBMS_OUTPUT.PUT_LINE('Execution Complete (v1.3)');
+    DBMS_OUTPUT.PUT_LINE('Execution Complete (v1.4)');
     DBMS_OUTPUT.PUT_LINE('============================================');
     DBMS_OUTPUT.PUT_LINE('Total Executed: ' || v_execute_count);
     DBMS_OUTPUT.PUT_LINE('Success: ' || v_success_count);

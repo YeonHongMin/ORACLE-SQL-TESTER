@@ -203,6 +203,45 @@ else
 fi
 capture_merge "large"
 
+# ---------- 04c bind corpus (NUMBER/DATE/VARCHAR2 peeked binds) ----------
+section "04c) Bind corpus workload + capture"
+BIND_ITER="${ST_BIND_WL_ITER:-100}"
+BIND_CHUNK="${ST_BIND_WL_CHUNK:-50}"
+BIND_MIN_SQL="${ST_BIND_SCALE_MIN_SQL:-200}"
+BIND_MIN_ROWS="${ST_BIND_SCALE_MIN_ROWS:-300}"
+: > "${LOG_DIR}/04c_bind_wl.log"
+from=1
+bbatch=0
+b_fail=0
+while [ "${from}" -le "${BIND_ITER}" ]; do
+  to=$((from + BIND_CHUNK - 1))
+  if [ "${to}" -gt "${BIND_ITER}" ]; then to="${BIND_ITER}"; fi
+  bbatch=$((bbatch + 1))
+  printf '%s\n%s\n' "${from}" "${to}" | st_sqlplus "${STAPP_SRC}" \
+    "${SCALE_DIR}/02c_stapp_bind_workload.sql" >> "${LOG_DIR}/04c_bind_wl.log" 2>&1
+  if ! tail -15 "${LOG_DIR}/04c_bind_wl.log" | grep -q 'BIND_WL_OK|'; then
+    fail "bind workload batch ${bbatch}"; b_fail=1; break
+  fi
+  capture_merge "bind${bbatch}"
+  from=$((to + 1))
+done
+if [ "${b_fail}" -eq 0 ]; then pass "bind workload batches=${bbatch} iter=1..${BIND_ITER}"; fi
+sqlplus -s "${ST_SRC}" > "${LOG_DIR}/04c_bind_counts.log" 2>&1 <<EOF
+SET PAGES 0 FEED OFF HEAD OFF
+SELECT 'BIND_MARK|'||COUNT(*) FROM tbl_tuning_set
+ WHERE tuning_set_name='${SET_E2E}' AND execution_context='SOURCE'
+   AND sql_text LIKE '%ST_BC_%';
+SELECT 'BIND_ROWS|'||COUNT(*) FROM tbl_bind_variables
+ WHERE tuning_set_id IN (SELECT tuning_set_id FROM tbl_tuning_set
+  WHERE tuning_set_name='${SET_E2E}' AND execution_context='SOURCE');
+EXIT
+EOF
+bmark=$(grep '^BIND_MARK|' "${LOG_DIR}/04c_bind_counts.log" | cut -d'|' -f2 | tr -d '[:space:]')
+brows=$(grep '^BIND_ROWS|' "${LOG_DIR}/04c_bind_counts.log" | cut -d'|' -f2 | tr -d '[:space:]')
+echo "  bind markers=${bmark:-0} bind_rows=${brows:-0}"
+if [ "${bmark:-0}" -ge "${BIND_MIN_SQL}" ]; then pass "bind marker SQLs (${bmark})"; else fail "bind markers ${bmark:-0} < ${BIND_MIN_SQL}"; fi
+if [ "${brows:-0}" -ge "${BIND_MIN_ROWS}" ]; then pass "bind rows (${brows})"; else fail "bind rows ${brows:-0} < ${BIND_MIN_ROWS}"; fi
+
 sqlplus -s "${ST_SRC}" > "${LOG_DIR}/05_counts.log" 2>&1 <<EOF
 SET PAGES 0 FEED OFF HEAD OFF
 SELECT 'E2E_SRC|'||COUNT(*) FROM tbl_tuning_set
