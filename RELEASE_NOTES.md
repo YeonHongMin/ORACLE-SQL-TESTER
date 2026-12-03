@@ -1,0 +1,26 @@
+# SQL-TESTER v0.1.2
+
+Oracle SPA/RAT 라이선스 없이 Source→Target SQL 성능 비교.
+
+## 이 패키지 (260819_180346)
+
+- 프로시저 접두 **ST_*** / 분석 테이블 `tbl_st_analysis`
+- Execute: `p_select_only` Y|N|Q, `p_exec_mode` EXECUTE|EXPLAIN, timeout
+- Analyze: 기본 메트릭 **BUFFER**, `compare_verdict`, Go/No-Go 리포트 KPI
+- **이관:** `ST_PACK_TUNING_SET` / `ST_UNPACK_TUNING_SET` 스테이징. Data Pump·`scp -rp`는 **사용자 절차** (제품은 `DBMS_DATAPUMP` 미호출)
+- Bind: `ST_BIND_UTIL` — VALUE_ANYDATA 우선, DATE 캐노니컬, Capture health (NONE/COMPLETE/PARTIAL/MISSING)
+- **쿼리 기반 결과 추출**: `vw_st_analysis_detail` + `src/target_db/04_st_result_queries.sql`
+  (plan 변경 ∧ 실행당 버퍼 증가 퍼널 — docs/07)
+- Cursor Capture: DML·SELECT·MERGE + **PL/SQL block(47)·CALL(170)** 프로시저 호출 캡처
+- Roles: `src/shared/02_create_st_roles.sql` + `02b_grant_st_role_objects.sql`
+- Lab: `00_full_regression` · `06_logic_qa` · `05_scale_regression` · `07_corpus_datapump_qa` · `08_capture_merge_qa` (Capture×2+AWR→Merge→Target)
+
+## 포함
+
+`src/`, README(사용자 가이드), AGENTS.md(SSOT), docs(01–08), examples(tests·type_corpus·scale_corpus·회귀 스크립트)
+
+## 제외
+
+`log/`, `release/` 이전 스냅샷, `examples/config_lab.env`, `.claude/`, `.cursor/`, `.codex/`
+
+시작: `README.md` (사용자 가이드, 제품 버전 **v0.1.2**). 버전 이력: `CHANGELOG.md`.
